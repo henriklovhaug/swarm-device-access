@@ -28,7 +28,10 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::coordinator::testing::{WITHIN, base};
-use super::{DOCKER_CALL_TIMEOUT, OnSubscribed, Options, Readiness, run_with};
+use super::{
+    BACKSTOP_INTERVAL, DOCKER_CALL_TIMEOUT, OnSubscribed, Options, RELOAD_VERIFY_DELAY, Readiness,
+    run_with,
+};
 use crate::config::{Runtime, new_store};
 use crate::docker::CallContext;
 use crate::docker::types::{Actor, Event};
@@ -261,7 +264,9 @@ async fn run_watcher_runs_beside_startup_and_events() {
     daemon.stop().await;
 }
 
-/// A completed systemd reload counts a re-apply and requests a pass.
+/// A completed systemd reload counts a re-apply and requests a pass, followed by a verification
+/// pass once the delay has passed: the re-apply can run before systemd's re-realization lands,
+/// and the verification re-asks after it has.
 #[tokio::test(start_paused = true)]
 async fn run_reapplies_on_a_completed_reload() {
     let (reload_sender, reloaded) = oneshot::channel::<OnReload>();
@@ -278,6 +283,40 @@ async fn run_reapplies_on_a_completed_reload() {
     eventually("the re-apply pass", WITHIN, || docker.list_calls() == 2).await;
     let reapplies = Scrape::of(&daemon.metrics).value("sda_reload_reapplies_total", &[]);
     assert_eq!(reapplies, Some(1.0));
+    tokio::time::sleep(RELOAD_VERIFY_DELAY).await;
+    eventually("the verification pass", WITHIN, || docker.list_calls() == 3).await;
+    let reapplies = Scrape::of(&daemon.metrics).value("sda_reload_reapplies_total", &[]);
+    assert_eq!(
+        reapplies,
+        Some(1.0),
+        "the verification is not a reload re-apply"
+    );
+    daemon.stop().await;
+}
+
+/// The backstop asks for a pass every `BACKSTOP_INTERVAL` without bumping the epoch: grants
+/// lost without a request are caught within one interval, and a backstop never announces a
+/// reload completion.
+#[tokio::test(start_paused = true)]
+async fn run_backstop_reconciles_periodically() {
+    let daemon = Daemon::start(FakeDocker::listing(&["listed"]), noop_watcher);
+    let docker = Arc::clone(&daemon.docker);
+    eventually("the startup pass", WITHIN, || docker.list_calls() == 1).await;
+
+    tokio::time::sleep(BACKSTOP_INTERVAL).await;
+    eventually("the backstop pass", WITHIN, || docker.list_calls() == 2).await;
+    tokio::time::sleep(BACKSTOP_INTERVAL).await;
+    eventually("the second backstop pass", WITHIN, || {
+        docker.list_calls() == 3
+    })
+    .await;
+    assert!(
+        !daemon
+            .logs
+            .contents()
+            .contains("config reload complete generation=1 epoch=2"),
+        "a backstop pass announced a reload"
+    );
     daemon.stop().await;
 }
 

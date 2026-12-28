@@ -50,6 +50,17 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// reconnects, shutdown) ever runs.
 pub const DOCKER_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long after a reload's re-apply pass the verification pass asks: systemd's re-realization
+/// of the unit cgroups can land after the `Reloading` completion edge, and a re-apply that runs
+/// before it sees healthy filters and re-attaches nothing — the detach then leaves the grants
+/// gone until something asks again.
+pub const RELOAD_VERIFY_DELAY: Duration = Duration::from_secs(2);
+
+/// How often the backstop asks for a pass over every running container, whatever asked for the
+/// last one: grants lost without a request — a detach that lands after the verification, or any
+/// other silent path — are caught within one interval.
+pub const BACKSTOP_INTERVAL: Duration = Duration::from_mins(5);
+
 /// Whether the daemon is subscribed to the Docker event stream: what `/readyz` reports. Clones
 /// share one flag; it starts not ready.
 #[derive(Debug, Clone, Default)]
@@ -166,9 +177,13 @@ async fn run_with<D, I, W, F, H, G>(
     let reloaded = Arc::clone(&coordinator);
     let reloaded_processor = Arc::clone(&processor);
     let reload_metrics = metrics.clone();
+    let verify_context = context.clone();
     let on_reload: OnReload = Arc::new(move || {
         reload_metrics.inc_reload_reapply();
         reloaded.request(reloaded_processor.generation());
+        // The re-apply pass can run before systemd's re-realization lands; ask again once it
+        // certainly has.
+        schedule_reload_verification(Arc::clone(&reloaded), &verify_context);
     });
     let subscribed = Arc::clone(&coordinator);
     let subscribed_processor = Arc::clone(&processor);
@@ -183,6 +198,10 @@ async fn run_with<D, I, W, F, H, G>(
     // The startup pass reconciles every running container under the startup config. In live
     // mode that replaces or strips grants a previous instance left behind.
     coordinator.request(processor.generation());
+
+    // The backstop: a periodic pass over every running container, whatever asked for the last
+    // one. It catches grants lost without a request within one interval.
+    spawn_backstop(&background, Arc::clone(&coordinator), context.clone());
 
     // The /dev watcher starts once the first pass has ended, so none of its requests can run a
     // pass that releases the event loop before the startup pass. Each establish asks for a
@@ -237,6 +256,52 @@ async fn run_with<D, I, W, F, H, G>(
     background.close();
     background.wait().await;
     coordinator.close_and_wait().await;
+}
+
+/// Asks for a verification pass [`RELOAD_VERIFY_DELAY`] from now: systemd's re-realization of
+/// the unit cgroups can land after the `Reloading` completion edge, and a re-apply that runs
+/// before it sees healthy filters and re-attaches nothing — the detach then leaves the grants
+/// gone until something asks again. Untracked on purpose: the select ends the task at
+/// shutdown, and a spawn into the run's tracker after it closes would panic.
+fn schedule_reload_verification<D, R>(coordinator: Arc<Coordinator<D, R>>, context: &CallContext)
+where
+    D: ContainerLister,
+    R: Reconciler,
+{
+    let verify_context = context.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = tokio::time::sleep(RELOAD_VERIFY_DELAY) => {}
+            _ = verify_context.done() => return,
+        }
+        coordinator.request_backstop();
+    });
+}
+
+/// Requests a pass over every running container every [`BACKSTOP_INTERVAL`], until `context`
+/// is done: the safety net for grants lost without a request by any path.
+fn spawn_backstop<D, R>(
+    background: &TaskTracker,
+    coordinator: Arc<Coordinator<D, R>>,
+    context: CallContext,
+) where
+    D: ContainerLister,
+    R: Reconciler,
+{
+    background.spawn(async move {
+        // The first tick is a whole interval away (an interval's first tick is immediate).
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + BACKSTOP_INTERVAL,
+            BACKSTOP_INTERVAL,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => coordinator.request_backstop(),
+                _ = context.done() => return,
+            }
+        }
+    });
 }
 
 #[cfg(test)]

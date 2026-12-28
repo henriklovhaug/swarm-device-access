@@ -445,6 +445,18 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
         self.request(0);
     }
 
+    /// Asks for a plain pass under the latest request without bumping the epoch: the periodic
+    /// backstop and the post-reload verification use it, so neither announces a reload
+    /// completion nor tracks hot-plug settling. It never blocks.
+    pub fn request_backstop(&self) {
+        {
+            let mut state = self.lock();
+            state.dirty = true;
+        }
+        debug!("backstop pass requested");
+        self.wake.notify_one();
+    }
+
     /// [`Coordinator::request`] as the processor's [`PassRequester`]. It holds the coordinator
     /// weakly, so the processor it is installed in does not keep its own coordinator alive.
     #[must_use]

@@ -22,7 +22,7 @@ flowchart TD
 
     subgraph daemon["src/daemon: run"]
         subscribe["subscribe (events, since=now)<br>before the listing"]
-        coord["<b>Coordinator::run</b> (one task)<br>passes: list running containers, reconcile each<br>(startup, SIGHUP via publish_and_reconcile, systemd reload)<br>retries with backoff, lifecycle sweep"]
+        coord["<b>Coordinator::run</b> (one task)<br>passes: list running containers, reconcile each<br>(startup, SIGHUP via publish_and_reconcile, systemd reload,<br>backstop timer)<br>retries with backoff, lifecycle sweep"]
         systemd["<b>systemd::supervise</b> (D-Bus, own task)<br>requests a pass per subscription and per reload"]
         hotplug["<b>hotplug::supervise</b> (inotify on /dev, blocking worker)<br>requests a pass per debounced change, establish and fallback tick"]
         listen["listen_events → consume_events<br>(reconnect loop)"]
@@ -99,6 +99,11 @@ line of its own: a container an earlier pass listed and a later one did not was 
 when the later list was taken. A container whose apply keeps failing holds back only the passes that
 listed it. Requests made while a pass runs coalesce into one trailing pass.
 
+`request_backstop` likewise adds no new config request and announces no reload: the post-reload
+verification pass and the periodic backstop (see
+[systemd daemon-reload handling](#systemd-daemon-reload-handling)) use it, and a pass it requests
+runs under the latest request like a hot-plug pass. It logs `backstop pass requested` at `Debug`.
+
 Events go through the coordinator too (`Coordinator::handle_event`). Every reconcile or cleanup of a
 container first reserves it, so work requested for a container that is already being handled
 coalesces into one follow-up instead of running twice.
@@ -157,6 +162,16 @@ signal with that name, so the watcher only counts one sent from `/org/freedeskto
 unique bus name that owns `org.freedesktop.systemd1` (resolved with `GetNameOwner` at startup and
 followed through the bus daemon's `NameOwnerChanged`). Re-applies are coalesced: reloads that
 complete while one runs lead to a single trailing run.
+
+Systemd's re-realization of the unit cgroups can land after the `Reloading` completion edge: a
+re-apply that runs before it sees healthy filters and re-attaches nothing, and the detach then
+leaves the grants gone until something asks again. The daemon therefore requests a verification
+pass `RELOAD_VERIFY_DELAY` (2 s) after every re-apply, by which time the re-realization has
+certainly landed; a pass that finds the filters wiped rebuilds them from the cached runtime
+originals. A periodic backstop (`BACKSTOP_INTERVAL`, 5 min) requests a pass over every running
+container whatever asked for the last one, so grants lost without a request — a detach that lands
+after the verification, or any other silent path — are caught within one interval. Both requests
+go through `request_backstop`, which bumps no epoch and announces no reload.
 
 The watcher runs on its own task, started before the startup pass, so connecting to the bus
 never delays the pass or the event loop. Each connection attempt is bounded (10 s): the connection
